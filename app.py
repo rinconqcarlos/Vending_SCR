@@ -274,12 +274,13 @@ INCOMPLETE = {
              "Tu reporte queda guardado por 36 horas.",
 }
 
-MENU_TEXT = (
+MENU_BODY = (
     "¡Hola! 👋 Bienvenido al canal de atención de *SCR Vending* 🤖\n\n"
-    "Para ayudarte de la mejor manera, selecciona una opción enviando únicamente el número:\n\n"
-    "1️⃣ Tuve un problema con un producto o saldo en una máquina. 🛠️\n"
-    "2️⃣ Proveedores, facturación o gestión administrativa. 💼"
+    "Para ayudarte de la mejor manera, toca una de las opciones:\n\n"
+    "🛠️ *Falla en máquina*: problema con un producto o saldo.\n"
+    "💼 *Administrativo*: proveedores, facturación o gestión administrativa."
 )
+MENU_BUTTONS = [("report", "Falla en máquina"), ("admin", "Administrativo")]
 
 ADMIN_TEXT = ("🤝 Gracias por comunicarte con el área administrativa de *SCR Vending*. "
               "Tu mensaje ha sido redirigido con el equipo encargado.")
@@ -501,9 +502,10 @@ def reply_next(phone, session, ack=""):
         save_session(phone, session)
         send_text(phone,
                   "✅ *¡Datos registrados exitosamente!*\n\n" + summary_text(cl) + "\n\n"
-                  "📲 Tu solicitud quedó en cola de atención. Tan pronto realicemos la transferencia, "
-                  "te compartiremos el comprobante por este medio. ¡Ofrecemos disculpas por el "
-                  "inconveniente y te deseamos un feliz día! 🙏")
+                  "📲 Tu solicitud quedó en cola de atención.\n\n"
+                  "Ahora, nuestro equipo validará los datos y la compra. Nos comunicaremos contigo "
+                  "para pedir información adicional o para enviar el soporte de la transferencia. "
+                  "¡Gracias por tu paciencia! 🙏")
         return
 
     session["state"] = "COLLECTING"
@@ -511,19 +513,19 @@ def reply_next(phone, session, ack=""):
     send_text(phone, (ack + "\n\n" if ack else "") + ASK[missing])
 
 
-def handle_new(phone, session, text, tl):
-    if is_admin_keyword(tl) or text == "2":
+def handle_new(phone, session, text, tl, button_id=None):
+    if button_id == "report" or text == "1":
+        session["state"] = "COLLECTING"
+        save_session(phone, session)
+        send_text(phone, START_TEXT)
+    elif button_id == "admin" or text == "2" or is_admin_keyword(tl):
         session["state"] = "SILENCED_ADMIN"
         session["checklist"] = {}
         save_session(phone, session)
         send_text(phone, ADMIN_TEXT)
-    elif text == "1":
-        session["state"] = "COLLECTING"
-        save_session(phone, session)
-        send_text(phone, START_TEXT)
     else:
         save_session(phone, session)
-        send_text(phone, MENU_TEXT)
+        send_buttons(phone, MENU_BODY, MENU_BUTTONS)
 
 
 def handle_existing_report(phone, session, text):
@@ -679,7 +681,7 @@ def _process(phone, text, msg_type, media_bytes, mime_type, button_id):
         handle_same_or_new(phone, session, text, tl, button_id)
         return
     if state == "NEW":
-        handle_new(phone, session, text, tl)
+        handle_new(phone, session, text, tl, button_id)
         return
     if state == "INCOMPLETE":
         if is_gratitude(text):
@@ -699,16 +701,18 @@ def process_user_interaction(phone, text, msg_type, media_bytes=None, mime_type=
 # Echoes (mensajes que un humano envía desde la app del celular)
 # ---------------------------------------------------------------------------
 def handle_echo(echo):
+    print(f"[echo] {json.dumps(echo, ensure_ascii=False)[:300]}")
     echo_id = echo.get("id")
     if echo_id and kv_get(f"botmsg:{echo_id}"):
         return  # es un mensaje del propio bot
     if is_duplicate(echo_id):
         return
-    customer = echo.get("to")
+    customer = re.sub(r"\D", "", str(echo.get("to") or echo.get("recipient_id") or ""))
     if not customer:
         return
     # ¿El equipo escribió únicamente la palabra de silencio? (ej: "proveedor")
-    body = (echo.get("text") or {}).get("body", "") if isinstance(echo.get("text"), dict) else ""
+    text_obj = echo.get("text")
+    body = text_obj.get("body", "") if isinstance(text_obj, dict) else str(echo.get("body", "") or "")
     typed = " ".join(re.findall(r"\w+", body.lower()))
 
     with phone_lock(customer):
@@ -734,6 +738,41 @@ def verify_signature(payload, signature):
         APP_SECRET.encode("utf-8"), payload, hashlib.sha256
     ).hexdigest()
     return hmac.compare_digest(signature, expected_sig)
+
+
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+
+
+def normalize_phone(raw):
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) == 10 and digits.startswith("3"):
+        digits = "57" + digits  # celular colombiano sin indicativo
+    return digits
+
+
+@app.route("/admin/silence", methods=["GET", "POST"])
+def admin_silence():
+    """
+    Apaga (o reactiva) el bot en un chat sin depender de los echoes.
+      Apagar:   /admin/silence?key=CLAVE&phone=3001234567
+      Reactivar:/admin/silence?key=CLAVE&phone=3001234567&action=unsilence
+    Requiere la variable ADMIN_KEY en Render (use una clave larga y aleatoria).
+    """
+    key = request.values.get("key", "")
+    if not ADMIN_KEY or not hmac.compare_digest(key, ADMIN_KEY):
+        return "No autorizado", 403
+    phone = normalize_phone(request.values.get("phone"))
+    if len(phone) < 10:
+        return "Número inválido", 400
+    with phone_lock(phone):
+        if request.values.get("action") == "unsilence":
+            kv_del(f"session:{phone}")
+            return f"✅ Bot reactivado en el chat de {phone}", 200
+        session = get_session(phone)
+        session["silenced_forever"] = True
+        session["state"] = "SILENCED_ADMIN"
+        save_session(phone, session)
+    return f"🔕 Bot desactivado para siempre en el chat de {phone}", 200
 
 
 @app.route("/", methods=["GET"])
