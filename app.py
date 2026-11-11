@@ -4,8 +4,11 @@ Bot de WhatsApp - SCR Vending SAS
 Cambios de esta versión:
   - Echoes (Coexistence): el bot se pausa cuando un humano responde desde el celular.
   - Candado por cliente: un mensaje a la vez por teléfono.
-  - Validación de máquina, monto (< $10.000 flujo normal, >= $10.000 revisión) y Nequi.
-  - Escalera de insistencia: pregunta -> ayuda con ejemplo -> queda INCOMPLETO (retomable).
+  - Validación de máquina universal y flexible:
+      * Normalización de ceros excesivos para cualquier código (A005 -> A05, B0002 -> B02, etc.).
+      * Aceptación de ubicación en texto libre al 2do intento sin congelar ni trabar el flujo.
+  - Validación de monto (< \$10.000 flujo normal, >= \$10.000 revisión) y Nequi.
+  - Escalera de insistencia: pregunta -> ayuda con ejemplo -> avance con texto libre.
   - Gemini solo EXTRAE datos (audios, textos largos); las respuestas son plantillas propias.
   - Opción "mismo reporte / nueva solicitud" con botones.
 """
@@ -37,18 +40,15 @@ PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID")
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "mi_token_secreto_vending_123")
 APP_SECRET = os.environ.get("APP_SECRET", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-# Verifique en la documentación de Google el nombre de modelo vigente.
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-# Verifique en la documentación de Meta la versión vigente de Graph API.
 GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v23.0")
 HUMAN_PAUSE_SECONDS = int(float(os.environ.get("HUMAN_PAUSE_HOURS", "6")) * 3600)
 
 AMOUNT_REVIEW_LIMIT = 10000      # monto >= a esto pasa a revisión humana
-MAX_FAILED_ATTEMPTS = 2          # fallos por dato antes de dejar el reporte INCOMPLETO
+MAX_FAILED_ATTEMPTS = 2          # fallos por dato antes de avance con texto libre
 SESSION_TTL = 129600             # 36 horas
 ADMIN_TTL = 2592000              # 30 días
 REPROMPT_COOLDOWN = 1800         # 30 min entre preguntas "mismo/nuevo"
-# Si el equipo escribe SOLO esta palabra desde el celular, el bot se apaga para siempre en ese chat.
 SILENCE_COMMAND = os.environ.get("SILENCE_COMMAND", "proveedor").strip().lower()
 
 ai_client = (
@@ -146,7 +146,6 @@ def is_duplicate(msg_id):
 
 @contextmanager
 def phone_lock(phone, wait=60, hold=45):
-    """Un solo mensaje a la vez por cliente."""
     key = f"lock:{phone}"
     token = uuid.uuid4().hex
     deadline = time.time() + wait
@@ -181,7 +180,6 @@ def _graph_post(payload):
             print(f"Error Graph API {res.status_code}: {data}")
         msgs = data.get("messages") or []
         if msgs and msgs[0].get("id"):
-            # Para reconocer (e ignorar) el echo de nuestros propios mensajes.
             kv_set(f"botmsg:{msgs[0]['id']}", "1", ex=86400)
         return data
     except Exception as e:
@@ -195,7 +193,6 @@ def send_text(to_phone, text):
 
 
 def send_buttons(to_phone, body, buttons):
-    """buttons: lista de (id, título) con título de máximo 20 caracteres."""
     return _graph_post({
         "messaging_product": "whatsapp", "to": to_phone, "type": "interactive",
         "interactive": {
@@ -228,7 +225,7 @@ def download_media_file(media_id):
 
 
 # ---------------------------------------------------------------------------
-# Textos del bot (plantillas propias; la IA nunca habla con el cliente)
+# Textos del bot
 # ---------------------------------------------------------------------------
 ASK = {
     "machine": "1️⃣ Indícanos el *código de la máquina* (el sticker arriba a la derecha, ej: A08, B001) "
@@ -237,7 +234,7 @@ ASK = {
              "dinero retenido, cobro digital sin despacho) 📝\n\n📌 _Atendemos novedades del día de hoy._",
     "photo": "Si tienes una *foto de la pantalla o del producto*, adjúntala 📸 "
              "(si no tienes, escribe *no tengo*).",
-    "amount": "Indícanos el *monto exacto ($)* que te debemos 💵 (solo la cifra, ej: 2500).",
+    "amount": "Indícanos el *monto exacto (\$)* que te debemos 💵 (solo la cifra, ej: 2500).",
     "nequi": "Por último, compártenos tu *número de Nequi* 📲.\n\n📌 _Solo devolvemos por Nequi. "
              "Si no tienes, puedes darnos el de un familiar o conocido._",
 }
@@ -251,8 +248,8 @@ ACK = {
 }
 
 HINTS = {
-    "machine": "No logré identificar la máquina 📍. Escríbeme el *código del sticker* (ej: A08, B001) "
-               "o el *nombre del lugar* donde está.",
+    "machine": "No logré identificar el código exacto 📍. Por favor escríbelo de nuevo (ej: A08, B001) "
+               "o dinos en qué *lugar o conjunto* está la máquina.",
     "fault": "Cuéntame en una frase qué pasó con la máquina 📝 "
              "(ej: se quedó atascado el producto, no dio cambio, se retuvo mi dinero).",
     "photo": "Envíame una *foto* de la pantalla o del producto 📸, o escribe *no tengo* para continuar sin foto.",
@@ -261,8 +258,8 @@ HINTS = {
 }
 
 INCOMPLETE = {
-    "machine": "Sin el código o la ubicación de la máquina no podemos ubicar tu caso 📍. "
-               "Cuando lo tengas, escríbelo aquí y *continuamos desde donde quedamos*. "
+    "machine": "Sin la ubicación de la máquina no podemos procesar tu caso 📍. "
+               "Cuando estés cerca o tengas el dato, escríbelo aquí y *continuamos*. "
                "Tu reporte queda guardado por 36 horas 🙏",
     "fault": "Necesitamos saber qué ocurrió con la máquina para gestionar tu caso 📝. "
              "Escríbenos (o envíanos un audio) cuando puedas y *continuamos desde donde quedamos* 🙏",
@@ -296,7 +293,7 @@ LABELS = {"machine": "📍 Máquina", "fault": "📝 Falla", "photo": "📸 Foto
 # Validadores y utilidades de texto
 # ---------------------------------------------------------------------------
 def fmt_money(value):
-    return "$" + f"{int(value):,}".replace(",", ".")
+    return "\$" + f"{int(value):,}".replace(",", ".")
 
 
 def is_gratitude(text):
@@ -311,22 +308,38 @@ def is_admin_keyword(text_lower):
 
 def detect_machine_code(text):
     text_lower = text.lower()
+    
+    # 1. Búsqueda exacta estándar
     for code in MACHINE_MAP.keys():
         if re.search(r"\b" + re.escape(code.lower()) + r"\b", text_lower):
             return code
+            
+    # 2. Normalización universal de ceros (ej: A005 -> A05, B0002 -> B02, C0009 -> C09)
+    # Funciona para cualquier secuencia de letras y números
+    normalized_text = re.sub(r'\b([a-z]+)0+(\d+)\b', r'\1\2', text_lower)
+    for code in MACHINE_MAP.keys():
+        norm_code = re.sub(r'\b([a-z]+)0+(\d+)\b', r'\1\2', code.lower())
+        if re.search(r"\b" + re.escape(norm_code) + r"\b", normalized_text):
+            return code
+
+    # 3. Búsqueda por alias de ubicación
     for alias, code in LOCATION_ALIASES.items():
         if alias in text_lower:
             return code
+            
     return None
 
 
-def parse_machine(raw):
+def parse_machine(raw, allow_free_text=False):
     raw = (raw or "").strip()
     code = detect_machine_code(raw)
     if code:
         return f"{code} - {MACHINE_MAP.get(code, 'Ubicación registrada')}"
-    if len(re.findall(r"[a-záéíóúñ]", raw.lower())) >= 3:
-        return raw[:80]  # ubicación libre
+    
+    # Permite texto libre si es el 2do intento o si contiene al menos 2 caracteres
+    if allow_free_text or len(re.findall(r"[a-záéíóúñ0-9]", raw.lower())) >= 2:
+        return raw[:80]
+        
     return None
 
 
@@ -342,8 +355,8 @@ def parse_no_photo(raw):
 
 
 def parse_amount(raw):
-    s = (raw or "").lower().replace("$", "").replace("pesos", "").replace("cop", "")
-    m = re.search(r"\b(\d{1,3})\s*mil\b", s)  # "2 mil" -> 2000
+    s = (raw or "").lower().replace("\$", "").replace("pesos", "").replace("cop", "")
+    m = re.search(r"\b(\d{1,3})\s*mil\b", s)
     if m:
         value = int(m.group(1)) * 1000
     else:
@@ -370,7 +383,7 @@ def parse_nequi(raw):
 
 PARSERS = {"machine": parse_machine, "fault": parse_fault, "photo": parse_no_photo,
            "amount": parse_amount, "nequi": parse_nequi}
-MAX_WORDS = {"machine": 6, "fault": 15, "photo": 4, "amount": 4, "nequi": 8}
+MAX_WORDS = {"machine": 10, "fault": 15, "photo": 4, "amount": 4, "nequi": 8}
 REFUSE_RE = re.compile(r"\b(no tengo|no quiero|no voy|prefiero no|no puedo|no uso)\b")
 
 
@@ -408,7 +421,7 @@ def summary_text(cl):
 
 
 # ---------------------------------------------------------------------------
-# Gemini: SOLO extrae datos. Nunca le escribe al cliente.
+# Gemini: Extractor de respaldo
 # ---------------------------------------------------------------------------
 SYSTEM_INSTRUCTION = (
     "Eres un extractor de datos para SCR Vending SAS (máquinas expendedoras en Colombia). "
@@ -449,15 +462,14 @@ def call_gemini(text, media_bytes, mime_type, checklist):
         data = json.loads(raw)
         return data if isinstance(data, dict) else None
     except Exception as e:
-        print(f"⚠️ Gemini falló (revise GEMINI_MODEL y la API key): {e}")
+        print(f"⚠️ Gemini falló: {e}")
         return None
 
 
-def validate_gemini(gem, cl):
-    """Acepta solo lo que Python puede validar y solo en campos aún vacíos."""
+def validate_gemini(gem, cl, is_retry=False):
     applied = {}
     if not cl.get("machine") and gem.get("machine"):
-        v = parse_machine(str(gem["machine"]))
+        v = parse_machine(str(gem["machine"]), allow_free_text=is_retry)
         if v:
             applied["machine"] = v
     if not cl.get("fault") and gem.get("fault"):
@@ -481,7 +493,6 @@ def validate_gemini(gem, cl):
 # Lógica de conversación
 # ---------------------------------------------------------------------------
 def reply_next(phone, session, ack=""):
-    """Decide qué sigue: revisión, cierre o la siguiente pregunta."""
     cl = session["checklist"]
     amount = int(cl["amount"]) if cl.get("amount") else 0
 
@@ -574,7 +585,6 @@ def handle_collecting(phone, session, text, msg_type, media_bytes, mime_type):
     cl = session["checklist"]
     attempts = session.setdefault("attempts", {})
 
-    # Foto: se guarda sin importar en qué paso llegue.
     got_photo = False
     if msg_type == "image":
         cl["has_photo"] = True
@@ -596,23 +606,30 @@ def handle_collecting(phone, session, text, msg_type, media_bytes, mime_type):
 
     applied = {}
     via_gemini = False
+    current_attempt = attempts.get(expected, 0)
+    is_retry = (current_attempt > 0)
 
-    # 1) Python primero (rápido y sin costo)
+    # 1) Python primero (rápido y flexible en 2do intento)
     if msg_type == "text" and text and len(text.split()) <= MAX_WORDS[expected]:
         if expected == "nequi" and REFUSE_RE.search(text.lower()) and not parse_nequi(text):
             session["state"] = "INCOMPLETE"
             save_session(phone, session)
             send_text(phone, INCOMPLETE["nequi"])
             return
-        value = PARSERS[expected](text)
+            
+        if expected == "machine":
+            value = parse_machine(text, allow_free_text=is_retry)
+        else:
+            value = PARSERS[expected](text)
+
         if value:
             applied[expected] = value
 
-    # 2) Gemini solo si Python no pudo (audios, textos largos, datos combinados)
+    # 2) Gemini si Python no capturó
     if not applied and (text or media_bytes):
         gem = call_gemini(text, media_bytes, mime_type, cl)
         if gem:
-            applied = validate_gemini(gem, cl)
+            applied = validate_gemini(gem, cl, is_retry=is_retry)
             via_gemini = True
 
     if applied:
@@ -629,21 +646,31 @@ def handle_collecting(phone, session, text, msg_type, media_bytes, mime_type):
         reply_next(phone, session, ack)
         return
 
-    if got_photo:  # llegó foto con un texto que no se pudo interpretar: seguimos
+    if got_photo:
         reply_next(phone, session, ACK["photo"])
         return
 
     # 3) Escalera de insistencia
-    attempts[expected] = attempts.get(expected, 0) + 1
+    attempts[expected] = current_attempt + 1
+    
+    # Si es el primer fallo, pedimos aclaración con el HINT
     if attempts[expected] < MAX_FAILED_ATTEMPTS:
         save_session(phone, session)
         send_text(phone, HINTS[expected])
         return
 
-    if expected == "photo":  # la foto es opcional: seguimos sin ella
+    # Si es la foto y falló/omitieron, avanzamos sin foto
+    if expected == "photo":
         cl["has_photo"] = True
         attempts.pop("photo", None)
         reply_next(phone, session, "Continuamos sin foto 👍")
+        return
+
+    # Si en la máquina falla por 2da vez pero envió un texto libre, lo tomamos como ubicación libre
+    if expected == "machine" and text and len(text.strip()) >= 2:
+        cl["machine"] = text.strip()[:80]
+        attempts.pop("machine", None)
+        reply_next(phone, session, "Ubicación registrada 📍")
         return
 
     session["state"] = "INCOMPLETE"
@@ -657,7 +684,6 @@ def _process(phone, text, msg_type, media_bytes, mime_type, button_id):
 
     session = get_session(phone)
 
-    # Chat silenciado para siempre por el equipo: el bot no responde a nada.
     if session.get("silenced_forever"):
         return
 
@@ -666,7 +692,6 @@ def _process(phone, text, msg_type, media_bytes, mime_type, button_id):
         send_text(phone, "🔄 *Sesión reiniciada.* Envía cualquier mensaje para iniciar de nuevo.")
         return
 
-    # Un humano respondió desde el celular: el bot se calla un rato.
     if session.get("human_until", 0) > time.time():
         return
 
@@ -698,19 +723,18 @@ def process_user_interaction(phone, text, msg_type, media_bytes=None, mime_type=
 
 
 # ---------------------------------------------------------------------------
-# Echoes (mensajes que un humano envía desde la app del celular)
+# Echoes
 # ---------------------------------------------------------------------------
 def handle_echo(echo):
     print(f"[echo] {json.dumps(echo, ensure_ascii=False)[:300]}")
     echo_id = echo.get("id")
     if echo_id and kv_get(f"botmsg:{echo_id}"):
-        return  # es un mensaje del propio bot
+        return
     if is_duplicate(echo_id):
         return
     customer = re.sub(r"\D", "", str(echo.get("to") or echo.get("recipient_id") or ""))
     if not customer:
         return
-    # ¿El equipo escribió únicamente la palabra de silencio? (ej: "proveedor")
     text_obj = echo.get("text")
     body = text_obj.get("body", "") if isinstance(text_obj, dict) else str(echo.get("body", "") or "")
     typed = " ".join(re.findall(r"\w+", body.lower()))
@@ -729,7 +753,7 @@ def handle_echo(echo):
 
 
 # ---------------------------------------------------------------------------
-# Webhook
+# Webhook y Admin
 # ---------------------------------------------------------------------------
 def verify_signature(payload, signature):
     if not APP_SECRET or not signature:
@@ -746,18 +770,12 @@ ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
 def normalize_phone(raw):
     digits = re.sub(r"\D", "", raw or "")
     if len(digits) == 10 and digits.startswith("3"):
-        digits = "57" + digits  # celular colombiano sin indicativo
+        digits = "57" + digits
     return digits
 
 
 @app.route("/admin/silence", methods=["GET", "POST"])
 def admin_silence():
-    """
-    Apaga (o reactiva) el bot en un chat sin depender de los echoes.
-      Apagar:   /admin/silence?key=CLAVE&phone=3001234567
-      Reactivar:/admin/silence?key=CLAVE&phone=3001234567&action=unsilence
-    Requiere la variable ADMIN_KEY en Render (use una clave larga y aleatoria).
-    """
     key = request.values.get("key", "")
     if not ADMIN_KEY or not hmac.compare_digest(key, ADMIN_KEY):
         return "No autorizado", 403
@@ -805,7 +823,6 @@ def async_process_webhook(data):
             value = change.get("value", {})
             print(f"[webhook] field={change.get('field')} claves={list(value.keys())}")
 
-            # Echoes: lo que el equipo escribe desde el celular
             for echo in value.get("message_echoes", []):
                 try:
                     handle_echo(echo)
@@ -849,7 +866,7 @@ def async_process_webhook(data):
                         msg_type = "text" if text else "document"
 
                     process_user_interaction(from_phone, text, msg_type,
-                                             media_bytes, mime_type, button_id)
+                                              media_bytes, mime_type, button_id)
                 except Exception as e:
                     print(f"Error procesando mensaje: {e}")
 
