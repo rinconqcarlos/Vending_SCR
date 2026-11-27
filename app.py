@@ -2,15 +2,14 @@
 Bot de WhatsApp - SCR Vending SAS
 
 Flujo vigente:
-  - Siempre envía el mensaje inicial institucional al abrir conversación (cualquier formato).
-  - Inmediatamente activa el bot de recolección sin quedar atrapado en menús.
+  - Ante CUALQUIER mensaje inicial (texto, foto, video, audio, sticker):
+      1. Envía siempre el mensaje inicial institucional (WELCOME_TEXT).
+      2. Inmediatamente despliega los botones: "Falla en máquina" o "Administrativo".
+  - Si el cliente inició con foto/video, guarda la evidencia automáticamente.
+  - Si el cliente ignora los botones y escribe directo el código/falla, el bot avanza sin trabarse.
   - Checklist: Máquina -> Hora de compra -> Falla -> Foto/Video -> Monto -> Nequi.
-  - Resolución tolerante de máquinas:
-      * Cualquier variación de ceros (A5, A05, A005, B7, B07, B007).
-      * Códigos nuevos no registrados en MACHINE_MAP (ej: B7) se aceptan y permiten avanzar.
-      * Coincidencia aproximada (fuzzy) para nombres mal escritos o sin tildes.
-      * Avance automático con texto libre si no encuentra el nombre de la máquina.
-  - Echoes (Coexistence): pausa automática cuando un asesor responde desde el celular.
+  - Resolución tolerante de máquinas (ceros, typos, códigos nuevos como B7 y texto libre).
+  - Protección contra condición de carrera en Echoes (Coexistence).
 """
 import os
 import re
@@ -171,12 +170,16 @@ def phone_lock(phone, wait=60, hold=45):
 
 
 # ---------------------------------------------------------------------------
-# Envío de mensajes
+# Envío de mensajes (con bandera anti-eco para Coexistence)
 # ---------------------------------------------------------------------------
 def _graph_post(payload):
     url = f"https://graph.facebook.com/{GRAPH_VERSION}/{PHONE_NUMBER_ID}/messages"
     headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}",
                "Content-Type": "application/json"}
+    to_phone = payload.get("to")
+    if to_phone:
+        # Marca el envío ANTES de llamar a Meta para evitar que el webhook echo pause el bot
+        kv_set(f"botsending:{to_phone}", "1", ex=20)
     try:
         res = requests.post(url, json=payload, headers=headers, timeout=10)
         data = res.json()
@@ -197,7 +200,7 @@ def send_text(to_phone, text):
 
 
 def send_buttons(to_phone, body, buttons):
-    return _graph_post({
+    res = _graph_post({
         "messaging_product": "whatsapp", "to": to_phone, "type": "interactive",
         "interactive": {
             "type": "button",
@@ -208,6 +211,11 @@ def send_buttons(to_phone, body, buttons):
             ]},
         },
     })
+    # Respaldo en texto plano si la API llegara a rechazar los botones interactivos
+    if not res or res.get("error"):
+        fallback = body + "\n\n1️⃣ *Falla en máquina*\n2️⃣ *Administrativo*"
+        send_text(to_phone, fallback)
+    return res
 
 
 def download_media_file(media_id):
@@ -242,15 +250,22 @@ WELCOME_TEXT = (
     "👨‍🏫 Pronto un asesor se pondrá en contacto contigo (revisa nuestros horarios en la descripción ⏰)"
 )
 
+MENU_BODY = (
+    "👇 *Selecciona una opción para iniciar:*\n\n"
+    "🛠️ *Falla en máquina*: problema con un producto o saldo.\n"
+    "💼 *Administrativo*: proveedores, facturación o gestión."
+)
+MENU_BUTTONS = [("report", "Falla en máquina"), ("admin", "Administrativo")]
+
 ASK = {
-    "machine": "1️⃣ Para agilizar tu caso, indícanos el *código de la máquina* (el sticker arriba a la derecha, ej: A08, B001) "
+    "machine": "1️⃣ Indícanos el *código de la máquina* (el sticker arriba a la derecha, ej: A08, B001) "
                "o la *ubicación/conjunto* donde te encuentras 📍",
     "purchase_time": "2️⃣ ¿A qué *hora aproximada* realizaste la compra? ⏰ (ej: 10:30 am, hace 10 minutos).",
     "fault": "Cuéntanos *¿qué le sucedió a la máquina?* (ej: producto atascado, no dio cambio, "
              "dinero retenido, cobro digital sin despacho) 📝",
     "photo": "3️⃣ Envíanos una *foto de la pantalla o evidencia del problema* 📸 "
              "(si no puedes tomarla ahora, escribe *no tengo*).",
-    "amount": "Indícanos el *monto exacto (\$)* que te debemos 💵 (solo la cifra, ej: 2500).",
+    "amount": "Indícanos el *monto exacto ($)* que te debemos 💵 (solo la cifra, ej: 2500).",
     "nequi": "Por último, compártenos tu *número de Nequi* 📲.\n\n📌 _Solo devolvemos por Nequi. "
              "Si no tienes, puedes darnos el de un familiar o conocido._",
 }
@@ -290,14 +305,6 @@ INCOMPLETE = {
              "Tu reporte queda guardado por 36 horas.",
 }
 
-MENU_BODY = (
-    "🤖 *Asistente virtual SCR Vending*\n"
-    "Selecciona el motivo de tu mensaje o escribe directamente los datos de tu novedad:\n\n"
-    "🛠️ *Falla en máquina*: problema con un producto o saldo.\n"
-    "💼 *Administrativo*: proveedores, facturación o gestión."
-)
-MENU_BUTTONS = [("report", "Falla en máquina"), ("admin", "Administrativo")]
-
 ADMIN_TEXT = ("🤝 Gracias por comunicarte con el área administrativa de *SCR Vending*. "
               "Tu mensaje ha sido redirigido con el equipo encargado.")
 
@@ -329,14 +336,12 @@ def normalize_text(text):
     return " ".join(clean.split())
 
 
-# Índice precalculado: ("a", 5) -> "A05", ("b", 1) -> "B001", etc.
 _CODE_INDEX = {}
 for _code in MACHINE_MAP.keys():
     _m = re.fullmatch(r"([a-zA-Z]+)0*(\d+)", _code.strip())
     if _m:
         _CODE_INDEX[(_m.group(1).lower(), int(_m.group(2)))] = _code
 
-# Índice normalizado de alias ordenado de más largo a más corto (evita que "hospital" gane a "hospital 2")
 _NORM_ALIASES = {}
 for _alias, _code in LOCATION_ALIASES.items():
     _NORM_ALIASES[normalize_text(_alias)] = _code
@@ -350,8 +355,7 @@ def detect_machine_code(text):
     if not norm:
         return None, None
 
-    # 1. Buscar patrón de código con cualquier cantidad de ceros, espacios o guiones:
-    #    Ej: A05, A005, A5, b7, b07, b007, m 02, maq a08
+    # 1. Cualquier código con ceros variables (A05, A005, A5, b7, b07, b007, maq a08)
     code_matches = re.findall(r"\b(?:maq|maquina|cod|codigo)?\s*([a-c]|m)\s*0*(\d{1,3})\b", norm)
     for prefix, num_str in code_matches:
         num = int(num_str)
@@ -361,18 +365,16 @@ def detect_machine_code(text):
         canonical = _CODE_INDEX.get((letter, num))
         if canonical:
             return canonical, f"{canonical} - {MACHINE_MAP[canonical]}"
-        # Si es un código válido que aún no está en MACHINE_MAP (ej: B7 / B07 / B007)
         formatted_code = f"{letter.upper()}{num:02d}"
         return formatted_code, f"Código {formatted_code} (por validar)"
 
-    # 2. Búsqueda por coincidencia directa de alias normalizado (sin tildes)
+    # 2. Alias normalizado (sin tildes)
     for alias_key in _SORTED_ALIAS_KEYS:
         if re.search(r"\b" + re.escape(alias_key) + r"\b", norm):
             code = _NORM_ALIASES[alias_key]
             return code, f"{code} - {MACHINE_MAP.get(code, 'Ubicación registrada')}"
 
-    # 3. Búsqueda aproximada (Fuzzy) para errores ortográficos (ej: "estasion", "hatho grand", "altmorada")
-    # Evaluamos la frase completa y también ventanas de 1 y 2 palabras
+    # 3. Coincidencia aproximada (Fuzzy) para errores ortográficos
     words = norm.split()
     candidates = [norm] + words + [" ".join(words[i:i + 2]) for i in range(len(words) - 1)]
     for cand in candidates:
@@ -387,10 +389,6 @@ def detect_machine_code(text):
 
 
 def parse_machine(raw, allow_free_text=True):
-    """
-    Si encuentra código o alias (incluso mal escrito o no listado como B7), devuelve formato normalizado.
-    Si no encuentra coincidencia, PERMITE AVANZAR con lo que escribió el cliente siempre que tenga contenido real.
-    """
     raw = (raw or "").strip()
     if not raw:
         return None
@@ -399,13 +397,11 @@ def parse_machine(raw, allow_free_text=True):
     if resolved_label:
         return resolved_label
 
-    # Descartar únicamente saludos vacíos o respuestas de 1 carácter sin sentido
     norm = normalize_text(raw)
     non_locations = {"hola", "buenas", "buenos dias", "buenas tardes", "buenas noches", "si", "no", "ok", "gracias", "ayuda"}
     if norm in non_locations or len(norm) < 2:
         return None
 
-    # Permitir avanzar con el texto libre del cliente para no trancar el flujo
     if allow_free_text:
         return f"Ubicación reportada: {raw[:80]}"
 
@@ -413,7 +409,7 @@ def parse_machine(raw, allow_free_text=True):
 
 
 def fmt_money(value):
-    return "\$" + f"{int(value):,}".replace(",", ".")
+    return "$" + f"{int(value):,}".replace(",", ".")
 
 
 def is_gratitude(text):
@@ -453,7 +449,7 @@ def parse_no_photo(raw):
 
 
 def parse_amount(raw):
-    s = (raw or "").lower().replace("\$", "").replace("pesos", "").replace("cop", "")
+    s = (raw or "").lower().replace("$", "").replace("pesos", "").replace("cop", "")
     m = re.search(r"\b(\d{1,3})\s*mil\b", s)
     if m:
         value = int(m.group(1)) * 1000
@@ -647,65 +643,49 @@ def reply_next(phone, session, ack=""):
 
 def handle_new(phone, session, text, tl, msg_type, media_bytes=None, mime_type=None, button_id=None):
     """
-    1. SIEMPRE envía el mensaje inicial institucional (WELCOME_TEXT).
-    2. Inmediatamente activa el bot según lo que haya enviado el usuario.
+    SIEMPRE (sí o sí, ante cualquier primer mensaje):
+      1. Envía WELCOME_TEXT.
+      2. Inmediatamente envía los botones "Falla en máquina" y "Administrativo".
+      3. Si el mensaje inicial incluía foto/video, guarda la evidencia en segundo plano.
     """
-    send_text(phone, WELCOME_TEXT)
-
-    if button_id == "admin" or text == "2" or is_admin_keyword(tl):
-        session["state"] = "SILENCED_ADMIN"
-        session["checklist"] = {}
-        save_session(phone, session)
-        send_text(phone, ADMIN_TEXT)
-        return
-
     if msg_type in ("image", "video"):
         session["checklist"]["has_photo"] = True
-        session["state"] = "COLLECTING"
-        if text:
-            handle_collecting(phone, session, text, "text", media_bytes, mime_type, prefix_ack=ACK["photo"])
-        else:
-            reply_next(phone, session, ACK["photo"])
-        return
 
-    if msg_type == "audio":
-        session["state"] = "COLLECTING"
-        save_session(phone, session)
-        send_text(phone, START_TEXT)
-        return
-
-    if button_id == "report" or text == "1":
-        session["state"] = "COLLECTING"
-        save_session(phone, session)
-        send_text(phone, START_TEXT)
-        return
-
-    # Si arrancó dando el código o ubicación directamente (ej: "B7", "Hato Grande", "máquina A08...")
-    code_match, _ = detect_machine_code(text)
-    if msg_type == "text" and (code_match or len(text.split()) >= 3):
-        session["state"] = "COLLECTING"
-        handle_collecting(phone, session, text, msg_type, media_bytes, mime_type)
-        return
-
+    send_text(phone, WELCOME_TEXT)
     session["state"] = "MENU_SENT"
     save_session(phone, session)
     send_buttons(phone, MENU_BODY, MENU_BUTTONS)
 
 
 def handle_menu_sent(phone, session, text, tl, msg_type, media_bytes=None, mime_type=None, button_id=None):
-    if button_id == "admin" or text == "2" or is_admin_keyword(tl):
+    """
+    Procesa la elección de botones ("Falla en máquina" / "Administrativo")
+    o avanza directamente si el cliente ignoró los botones y envió datos.
+    """
+    norm_tl = normalize_text(tl)
+
+    # Opción 1: Falla en máquina
+    if button_id == "report" or norm_tl in ("1", "falla", "falla en maquina", "reporte", "reportar"):
+        session["state"] = "COLLECTING"
+        save_session(phone, session)
+        prefix = ACK["photo"] if session["checklist"].get("has_photo") else ""
+        reply_next(phone, session, prefix)
+        return
+
+    # Opción 2: Administrativo
+    if button_id == "admin" or norm_tl in ("2", "administrativo", "admin") or is_admin_keyword(tl):
         session["state"] = "SILENCED_ADMIN"
         session["checklist"] = {}
         save_session(phone, session)
         send_text(phone, ADMIN_TEXT)
         return
 
-    if button_id == "report" or text == "1":
-        session["state"] = "COLLECTING"
-        save_session(phone, session)
-        send_text(phone, START_TEXT)
+    # Si escribió un saludo repetido sin elegir opción, recordamos los botones
+    if norm_tl in ("hola", "buenas", "buenos dias", "buenas tardes", "buenas noches"):
+        send_buttons(phone, MENU_BODY, MENU_BUTTONS)
         return
 
+    # Si envió directamente la foto, código de máquina o descripción, entra directo a COLLECTING
     session["state"] = "COLLECTING"
     handle_collecting(phone, session, text, msg_type, media_bytes, mime_type)
 
@@ -909,7 +889,7 @@ def process_user_interaction(phone, text, msg_type, media_bytes=None, mime_type=
 
 
 # ---------------------------------------------------------------------------
-# Echoes
+# Echoes (Coexistence)
 # ---------------------------------------------------------------------------
 def handle_echo(echo):
     print(f"[echo] {json.dumps(echo, ensure_ascii=False)[:300]}")
@@ -921,6 +901,11 @@ def handle_echo(echo):
     customer = re.sub(r"\D", "", str(echo.get("to") or echo.get("recipient_id") or ""))
     if not customer:
         return
+
+    # Ignora el eco si el propio bot acaba de enviar mensajes a este cliente
+    if kv_get(f"botsending:{customer}"):
+        return
+
     text_obj = echo.get("text")
     body = text_obj.get("body", "") if isinstance(text_obj, dict) else str(echo.get("body", "") or "")
     typed = " ".join(re.findall(r"\w+", body.lower()))
@@ -1015,50 +1000,4 @@ def async_process_webhook(data):
                 except Exception as e:
                     print(f"Error procesando echo: {e}")
 
-            business_digits = re.sub(r"\D", "", value.get("metadata", {}).get("display_phone_number", ""))
-
-            for message_data in value.get("messages", []):
-                try:
-                    msg_id = message_data.get("id")
-                    if is_duplicate(msg_id):
-                        continue
-
-                    from_phone = message_data.get("from")
-                    msg_type = message_data.get("type")
-                    if not from_phone or from_phone == business_digits:
-                        continue
-                    if msg_type in HARD_IGNORED_TYPES:
-                        continue
-
-                    text, media_bytes, mime_type, button_id = "", None, None, None
-
-                    if msg_type == "text":
-                        text = message_data.get("text", {}).get("body", "")
-                    elif msg_type == "image":
-                        text = message_data.get("image", {}).get("caption", "")
-                        media_bytes, mime_type = download_media_file(
-                            message_data.get("image", {}).get("id"))
-                    elif msg_type == "video":
-                        text = message_data.get("video", {}).get("caption", "")
-                    elif msg_type == "audio":
-                        pass
-                    elif msg_type == "button":
-                        text = message_data.get("button", {}).get("text", "")
-                    elif msg_type == "interactive":
-                        inter = message_data.get("interactive", {})
-                        reply = inter.get("button_reply") or inter.get("list_reply") or {}
-                        button_id = reply.get("id")
-                        text = reply.get("title", "")
-                        msg_type = "text"
-                    elif msg_type == "document":
-                        text = message_data.get("document", {}).get("caption", "")
-                        msg_type = "text" if text else "document"
-
-                    process_user_interaction(from_phone, text, msg_type,
-                                             media_bytes, mime_type, button_id)
-                except Exception as e:
-                    print(f"Error procesando mensaje: {e}")
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+            business_digits = re.sub(r"\D", "", value.get("metadata
